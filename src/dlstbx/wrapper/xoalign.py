@@ -50,6 +50,11 @@ class XOalignWrapper(Wrapper):
             dlstbx.util.symlink.create_parent_symlink(working_directory, symlink)
 
         # XOalign takes the datum innermost axis first: phi,kappa|chi,omega.
+        # Note that XOalign's help text and its log ("Relative zero position
+        # (Datum)  Omega  Kappa  Phi") label the values as omega,kappa,phi, but
+        # this is only a fixed label printed after the values in the order they
+        # were given; ThreeAxisRotation2.setAngles applies them in reverse, so
+        # the first value is used for phi and the last for omega.
         # XDS and Mosflm only model the scan axis (omega), so the orientation
         # they report is already referred to omega = 0, with the chi/kappa and
         # phi rotations still included. The datum omega must therefore be 0,

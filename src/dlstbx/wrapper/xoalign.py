@@ -104,7 +104,18 @@ class XOalignWrapper(Wrapper):
         with open(working_directory / "XOalign.log", "w") as log_file:
             log_file.write(result.stdout)
 
-        self.insertXOalignStrategies(result.stdout)
+        # XOalign does not read the space group from mosflm mat files and always
+        # reports P1 for them, so take it from the SYMM line instead and leave it
+        # blank if there isn't one
+        is_mosflm = experiment_file.suffix.lower() == ".mat"
+        mosflm_space_group = None
+        if is_mosflm:
+            for line in experiment_file.read_text().splitlines():
+                if match := re.match(r"\s*SYMM\s+(.+?)\s*$", line):
+                    mosflm_space_group = match.group(1)
+                    break
+
+        self.insertXOalignStrategies(result.stdout, is_mosflm, mosflm_space_group)
 
         results_directory.mkdir(parents=True, exist_ok=True)
 
@@ -120,7 +131,9 @@ class XOalignWrapper(Wrapper):
                 shutil.copy(path, results_directory)
         return success
 
-    def insertXOalignStrategies(self, xoalign_log):
+    def insertXOalignStrategies(
+        self, xoalign_log, is_mosflm=False, mosflm_space_group=None
+    ):
         smargon = False
         found_solutions = False
 
@@ -209,7 +222,12 @@ class XOalignWrapper(Wrapper):
             uc_params = crystal_symmetry.unit_cell().parameters()
             for i, p in enumerate(("a", "b", "c", "alpha", "beta", "gamma")):
                 d["unitcell%s" % p] = uc_params[i]
-            d["spacegroup"] = crystal_symmetry.space_group_info().type().lookup_symbol()
+            if is_mosflm:
+                d["spacegroup"] = mosflm_space_group
+            else:
+                d["spacegroup"] = (
+                    crystal_symmetry.space_group_info().type().lookup_symbol()
+                )
             ispyb_command_list.append(d)
 
             # Step 3: Store screeningStrategy results, linked to the screeningOutputId

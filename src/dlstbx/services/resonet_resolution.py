@@ -7,7 +7,6 @@ import time
 from typing import Optional
 
 import dxtbx
-import dxtbx.nexus
 import h5py
 import numpy as np
 import nxmx
@@ -29,6 +28,30 @@ class GridInfo(pydantic.BaseModel):
     dy_mm: float
     snaked: bool
     orientation: Orientation
+
+
+def _normalise_raw(raw) -> np.ndarray:
+    """Convert a raw detector frame to float32 photon counts with masked pixels < 0.
+
+    Dectris Eiger images are stored as uint16 or uint32 depending on the
+    bit_depth_image chosen by the detector for the collection.  Module gaps /
+    masked pixels carry the sentinel 2**N - 1 and defective pixels 2**N - 2.
+    These are mapped to -1 / -2 so that ResoNet's default mask (raw >= 0)
+    excludes them, while genuine counts keep their full value (ResoNet clips
+    high counts itself).  Signed integer data is assumed to come from dxtbx,
+    which has already mapped the sentinels.
+    """
+    if isinstance(raw, tuple):
+        raw = raw[0]
+    if not isinstance(raw, np.ndarray):
+        raw = raw.as_numpy_array()
+    if np.issubdtype(raw.dtype, np.unsignedinteger):
+        top = np.iinfo(raw.dtype).max
+        out = raw.astype(np.float32)
+        out[raw == top] = -1
+        out[raw == top - 1] = -2
+        return out
+    return raw.astype(np.float32, copy=False)
 
 
 class ResonetResolutionParameters(pydantic.BaseModel):
@@ -114,17 +137,11 @@ class DLSResonetResolution(CommonService):
             if target_frame is not None:
                 if 0 <= target_frame < len(paths):
                     loader = dxtbx.load(paths[target_frame])
-                    raw = loader.get_raw_data()
-                    if isinstance(raw, tuple):
-                        raw = raw[0]
-                    yield raw, target_frame
+                    yield _normalise_raw(loader.get_raw_data()), target_frame
                 return
             for frame_idx, path in enumerate(paths):
                 loader = dxtbx.load(path)
-                raw = loader.get_raw_data()
-                if isinstance(raw, tuple):
-                    raw = raw[0]
-                yield raw, frame_idx
+                yield _normalise_raw(loader.get_raw_data()), frame_idx
             return
         if target_frame is not None:
             try:
@@ -142,7 +159,7 @@ class DLSResonetResolution(CommonService):
                     dataset = h5_file[dsetname]
                     dataset.id.refresh()
                     raw_image = dataset[frame, ...]  # Slice your frame
-                    yield raw_image, target_frame
+                    yield _normalise_raw(raw_image), target_frame
                 return
             except Exception:
                 self.log.exception(f"Error reading {h5_data_file}")
@@ -150,9 +167,6 @@ class DLSResonetResolution(CommonService):
         with h5py.File(image_file, swmr=True) as f:
             nxmx_obj = nxmx.NXmx(f)
             nxsample = nxmx_obj.entries[0].samples[0]
-            nxinstrument = nxmx_obj.entries[0].instruments[0]
-            nxdetector = nxinstrument.detectors[0]
-            nxdata = nxmx_obj.entries[0].data[0]
             dependency_chain = nxmx.get_dependency_chain(nxsample.depends_on)
             scan_axis = None
             for t in dependency_chain:
@@ -171,9 +185,11 @@ class DLSResonetResolution(CommonService):
             if scan_axis is None:
                 scan_axis = nxsample.depends_on
             num_images = len(scan_axis)
-            for frame_idx, j in enumerate(tqdm(range(num_images), unit=" images")):
-                (raw_image,) = dxtbx.nexus.get_raw_data(nxdata, nxdetector, j)
-                yield raw_image.as_numpy_array(), frame_idx
+        # Use the dxtbx format class, which reads bit_depth_image /
+        # bit_depth_readout and maps Eiger sentinels (and supports uint32).
+        loader = dxtbx.load(image_file)
+        for frame_idx in tqdm(range(num_images), unit=" images"):
+            yield _normalise_raw(loader.get_raw_data(frame_idx)), frame_idx
 
     def eat_images(self, glob_s, max_proc=None, seen_images=None):
         """Process images matching glob_s.
@@ -258,18 +274,19 @@ class DLSResonetResolution(CommonService):
             self._predictor.cent = float(bx), float(by)
             self._predictor.quads = valid_quads[:2]
 
+            # Rebuild the default mask from this file's own sentinels rather
+            # than reusing one cached from an earlier dataset.
+            self._predictor._default_mask = None
+
             frame_count = 0
             target_frame = seen_images - 1 if seen_images is not None else None
+            t = time.time()
             for raw_image, frame_idx in self.load_image_from_file(
                 f, target_frame=target_frame
             ):
+                t_reads.append(time.time() - t)
                 if max_proc is not None and frame_count >= max_proc:
                     break
-
-                t = time.time()
-                if raw_image.dtype != np.int16:
-                    raw_image = raw_image.astype(np.int16)
-                t_reads.append(time.time() - t)
 
                 # plot_detector_image(
                 #    raw_image,
@@ -277,7 +294,7 @@ class DLSResonetResolution(CommonService):
                 #    title=f"{os.path.basename(f)} frame {frame_idx}",
                 # )
 
-                self._predictor._set_pixel_tensor(raw_image.astype(np.float32))
+                self._predictor._set_pixel_tensor(raw_image)
                 if self._kind == "reso":
                     with self._cuda_profiler.record():
                         d = self._predictor.detect_resolution()
@@ -321,6 +338,7 @@ class DLSResonetResolution(CommonService):
                     raise ValueError(f"Unknown kind {self._kind!r}; cannot process")
                 seen += 1
                 frame_count += 1
+                t = time.time()
 
         if t_reads:
             t_wall_end = time.time()

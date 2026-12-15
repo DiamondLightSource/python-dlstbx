@@ -1,336 +1,238 @@
 from __future__ import annotations
 
-import os
-import shutil
+import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 import gemmi
 import molviewspec as mvs
-import numpy as np
-import pandas as pd
+
+ANOM_COLOUR = "#da21fa"
+FOFC_COLOUR = "#2f78d7"
+ANOM_ISOVALUE = 3
+FOFC_ISOVALUE = 1.5
+ANOM_RADIUS = 3  # Å, radius of anomalous map cropped around each peak
+FOFC_RADIUS = 6  # Å, radius of 2FO-FC map cropped around each peak
+NEAREST_ATOM_RADIUS = 5  # Å, max peak to atom distance for showing interactions
 
 
-def parse_anode(pdb_file, anode_log, cutoff_sigma):
-    atoms = []
-    with open(anode_log, "r") as f:
-        st = gemmi.read_structure(pdb_file)
-        cell = st.cell
+class Peak(NamedTuple):
+    name: str
+    x: float
+    y: float
+    z: float
+    height: float
 
-        lines = f.readlines()
-        # Find the starting point
-        start = None
-        for i, line in enumerate(lines):
-            if "Strongest unique anomalous peaks" in line:
-                start = i + 4  # start 4 lines after
-                break
-
-        if start is None:
-            raise ValueError("Couldn't find 'Strongest unique anomalous peaks' in file")
-
-        for line in lines[start:]:
-            stripped = line.strip()
-            if not stripped:
-                break  # stop at first empty line
-            parts = stripped.split()
-            # if len(parts) == 8:  # 8 columns
-
-            atom_name = parts[0]
-            xf, yf, zf = map(float, parts[1:4])
-            height = float(parts[4])
-            if height < cutoff_sigma:
-                break
-            coords = cell.orthogonalize(gemmi.Fractional(xf, yf, zf))
-            atoms.append([atom_name, coords[0], coords[1], coords[2], height])
-
-    atoms_df = pd.DataFrame(atoms, columns=["Atom", "x", "y", "z", "Height"])
-
-    return atoms_df
+    @property
+    def xyz(self) -> list[float]:
+        return [self.x, self.y, self.z]
 
 
-def save_cropped_maps(
-    pdb_file, map_file, atoms_df, peaks, radius, prefix, results_directory
-):
-    st = gemmi.read_structure(pdb_file)
-    cell = st.cell
+def parse_anode(anode_log: Path, cell: gemmi.UnitCell, cutoff_sigma: float):
+    lines = anode_log.read_text().splitlines()
+    try:
+        start = next(
+            i + 4  # peak table starts 4 lines after the heading
+            for i, line in enumerate(lines)
+            if "Strongest unique anomalous peaks" in line
+        )
+    except StopIteration:
+        raise ValueError("Couldn't find 'Strongest unique anomalous peaks' in file")
 
-    tmpdir = Path(results_directory) / "tmp_molviewspec"
-    tmpdir.mkdir(parents=False, exist_ok=True)
+    peaks = []
+    for line in lines[start:]:
+        parts = line.split()
+        if not parts:
+            break  # stop at first empty line
+        height = float(parts[4])
+        if height < cutoff_sigma:
+            break
+        pos = cell.orthogonalize(gemmi.Fractional(*map(float, parts[1:4])))
+        peaks.append(Peak(parts[0], pos.x, pos.y, pos.z, height))
+    return peaks
 
-    for i in range(peaks):
-        m = gemmi.read_ccp4_map(map_file, setup=True)
-        grid = m.grid
 
-        mask = grid.clone()
-        mask.fill(0.0)
+def crop_map(
+    ccp4: gemmi.Ccp4Map, centre: gemmi.Position, radius: float, tmpfile: Path
+) -> bytes:
+    """Return a CCP4 map, masked to a sphere of the given radius around centre"""
+    mask = ccp4.grid.clone()
+    mask.fill(0.0)
+    mask.set_points_around(centre, radius, 1.0, use_pbc=True)  # spherical mask in Å
 
-        map_out = f"{prefix}{i + 1}.map"  #
-        center = gemmi.Position(
-            atoms_df["x"][i], atoms_df["y"][i], atoms_df["z"][i]
-        )  # peak loc
+    cropped = gemmi.Ccp4Map()
+    cropped.grid = ccp4.grid.clone()
+    cropped.grid.array[:] *= mask.array
+    cropped.update_ccp4_header(update_stats=False)
+    # Keep the full map's DMIN, DMAX, DMEAN and RMS, as the viewer contours
+    # relative to these and the masked map is mostly zeros
+    for word in (20, 21, 22, 55):
+        cropped.set_header_float(word, ccp4.header_float(word))
 
-        mask.set_points_around(center, radius, 1.0, use_pbc=True)  # spherical mask in Å
-
-        dl = gemmi.Position(radius, radius, radius)  # box d/2
-        box = gemmi.FractionalBox()
-        box.extend(cell.fractionalize(center - dl))
-        box.extend(cell.fractionalize(center + dl))
-
-        grid.array[:] *= mask.array
-        m.set_extent(box)
-        outfile = str(f"{tmpdir}/{map_out}")
-        m.write_ccp4_map(outfile)
+    cell = ccp4.grid.unit_cell
+    dl = gemmi.Position(radius, radius, radius)  # box d/2
+    box = gemmi.FractionalBox()
+    box.extend(cell.fractionalize(centre - dl))
+    box.extend(cell.fractionalize(centre + dl))
+    cropped.set_extent(box)
+    cropped.write_ccp4_map(str(tmpfile))
+    return tmpfile.read_bytes()
 
 
 def find_camera_pos(structure: gemmi.Structure):
-    atoms = [
-        atom
-        for model in structure
-        for chain in model
-        for residue in chain
-        for atom in residue
-    ]
+    atoms = [cra.atom for cra in structure[0].all()]
     a, b, c, d = gemmi.find_best_plane(atoms)
-    # normal = gemmi.Vec3(a, b, c)
-
+    # Target the centroid of the atoms, viewed along the best plane normal
     targetp = gemmi.Position(0, 0, 0)
-    # The center can be taken as the centroid of the input atoms projected onto the plane
     for atom in atoms:
         targetp += atom.pos
     targetp /= len(atoms)
-    targetp
-
     camera_pos = targetp - (120 * gemmi.Position(a, b, c))
-
     return targetp.tolist(), camera_pos.tolist()
 
 
-def gen_html_anode(results_directory, cutoff_sigma):
-    pdb_file = results_directory + "/final.pdb"
-    mtz_file = results_directory + "/final.mtz"
-    anode_map = results_directory + "/anode.map"
-    anode_log = results_directory + "/anode.lsa"
-
-    atoms_df = parse_anode(pdb_file, anode_log, cutoff_sigma)
-    peaks = len(atoms_df)  # set peaks to length of atoms_df
-    heights = atoms_df["Height"]
-
-    # convert dimple mtz to map format
-    map_file = results_directory + "/final.map"
-    os.system(f"gemmi sf2map {mtz_file} {map_file}")
-
-    save_cropped_maps(
-        pdb_file,
-        anode_map,
-        atoms_df,
-        peaks=peaks,
-        radius=3,
-        prefix="box",
-        results_directory=results_directory,
+def add_structure(builder: mvs.Builder):
+    structure = builder.download(url="pdb").parse(format="pdb").model_structure()
+    structure.component(selector="polymer").representation(
+        type="surface", size_factor=0.9
+    ).opacity(opacity=0.2).color(color="#AABDF1")
+    structure.component(selector="polymer").representation().opacity(
+        opacity=0.25
+    ).color(custom={"molstar_color_theme_name": "chain_id"})
+    structure.component(selector="ligand").representation(type="ball_and_stick").color(
+        custom={"molstar_color_theme_name": "element-symbol"}
     )
+    structure.component(selector="ligand").representation(type="surface").opacity(
+        opacity=0.1
+    ).color(custom={"molstar_color_theme_name": "element-symbol"})
+    return structure
 
-    save_cropped_maps(
-        pdb_file,
-        map_file,
-        atoms_df,
-        peaks=peaks,
-        radius=6,
-        prefix="fbox",
-        results_directory=results_directory,
-    )  # 2fofc
 
-    st = gemmi.read_structure(pdb_file)
-    cell = st.cell
+def add_peak_markers(
+    builder: mvs.Builder,
+    peaks: list[Peak],
+    label_size: float,
+    focus_peak_num: int | None = None,
+):
+    for peak_num, peak in enumerate(peaks, start=1):
+        marker = (
+            builder.primitives(opacity=0.1)
+            .sphere(
+                center=peak.xyz,
+                radius=1,
+                color=ANOM_COLOUR,
+                tooltip=f"peak {peak_num}",
+            )
+            .label(position=peak.xyz, text=f"{peak_num}", label_size=label_size)
+        )
+        if peak_num == focus_peak_num:
+            # Centre on the peak itself, not on any nearby model atoms
+            marker.focus(radius=FOFC_RADIUS)
+
+
+def add_isosurface(
+    builder: mvs.Builder, url: str, isovalue: float, colour: str
+) -> None:
+    builder.download(url=url).parse(format="map").volume().representation(
+        type="isosurface",
+        relative_isovalue=isovalue,
+        show_wireframe=True,
+        show_faces=False,
+    ).color(color=colour).opacity(opacity=0.25)
+
+
+def gen_html_anode(results_directory: str | Path, cutoff_sigma: float):
+    results_directory = Path(results_directory)
+    pdb_file = results_directory / "final.pdb"
+    mtz_file = results_directory / "final.mtz"
+    anode_map = results_directory / "anode.map"
+    anode_log = results_directory / "anode.lsa"
+
+    st = gemmi.read_structure(str(pdb_file))
+    peaks = parse_anode(anode_log, st.cell, cutoff_sigma)
+
+    anom_ccp4 = gemmi.read_ccp4_map(str(anode_map), setup=True)
+    fofc_ccp4 = gemmi.Ccp4Map()
+    fofc_ccp4.grid = gemmi.read_mtz_file(str(mtz_file)).transform_f_phi_to_map(
+        "FWT", "PHWT", sample_rate=3
+    )
+    fofc_ccp4.update_ccp4_header()
+
+    data_dict: dict[str, str | bytes] = {"pdb": pdb_file.read_text()}
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmpfile = Path(tmpdir) / "cropped.map"
+        for peak_num, peak in enumerate(peaks, start=1):
+            centre = gemmi.Position(*peak.xyz)
+            data_dict[f"map{peak_num}"] = crop_map(
+                anom_ccp4, centre, ANOM_RADIUS, tmpfile
+            )
+            data_dict[f"fmap{peak_num}"] = crop_map(
+                fofc_ccp4, centre, FOFC_RADIUS, tmpfile
+            )
 
     snapshot_list = []
 
-    for j in range(peaks):
-        globals()["map_file" + str(j + 1)] = (
-            f"{results_directory}/tmp_molviewspec/box{j + 1}.map"
-        )
-        globals()["fmap_file" + str(j + 1)] = (
-            f"{results_directory}/tmp_molviewspec/fbox{j + 1}.map"
-        )
-
-        with open(globals()["map_file" + str(j + 1)], mode="rb") as f:
-            globals()["map_data" + str(j + 1)] = f.read()
-
-        with open(globals()["fmap_file" + str(j + 1)], mode="rb") as f:
-            globals()["fmap_data" + str(j + 1)] = f.read()
-
+    # Main page
+    builder = mvs.create_builder()
+    add_structure(builder)
+    add_peak_markers(builder, peaks, label_size=5)
+    for peak_num in range(1, len(peaks) + 1):
+        add_isosurface(builder, f"map{peak_num}", ANOM_ISOVALUE, ANOM_COLOUR)
     targetp, camerap = find_camera_pos(st)
-    ns = (
-        gemmi.NeighborSearch(st[0], cell, 5).populate(include_h=False).populate()
-    )  # neighbour search
+    builder.camera(position=camerap, target=targetp, up=[0, 0, 1])
+    snapshot_list.append(
+        builder.get_snapshot(
+            title="Main View",
+            description=f"## Anode Results: \n ### Summary \n - Anomalous difference map shown at {ANOM_ISOVALUE}σ, magenta for the top {len(peaks)} sites listed in 'anode.lsa'",
+            transition_duration_ms=700,
+            linger_duration_ms=5000,
+            key="Main",
+        )
+    )
 
-    for i in range(peaks + 1):
-        if i == 0:  # main page is different to all the others
-            builder = mvs.create_builder()
+    # Individual peak pages
+    ns = gemmi.NeighborSearch(st[0], st.cell, NEAREST_ATOM_RADIUS).populate(
+        include_h=False
+    )
+    for peak_num, peak in enumerate(peaks, start=1):
+        builder = mvs.create_builder()
+        structure = add_structure(builder)
+        add_peak_markers(builder, peaks, label_size=2, focus_peak_num=peak_num)
 
-            structure = (
-                builder.download(url=pdb_file).parse(format="pdb").model_structure()
-            )  # symmetry_mates_structure()
-            structure.component(selector="polymer").representation(
-                type="surface", size_factor=0.9
-            ).opacity(opacity=0.2).color(color="#AABDF1")
-            structure.component(selector="polymer").representation().opacity(
-                opacity=0.25
-            ).color(custom={"molstar_color_theme_name": "chain_id"})
-            structure.component(selector="ligand").representation(
-                type="ball_and_stick"
-            ).color(custom={"molstar_color_theme_name": "element-symbol"})
-            structure.component(selector="ligand").representation(
-                type="surface"
-            ).opacity(opacity=0.1).color(
-                custom={"molstar_color_theme_name": "element-symbol"}
-            )
-
-            for j in range(peaks):
-                peakcoords = np.array(
-                    [atoms_df["x"][j], atoms_df["y"][j], atoms_df["z"][j]]
-                ).tolist()
-                labelcoords = np.array(
-                    [atoms_df["x"][j], atoms_df["y"][j], atoms_df["z"][j]]
-                ).tolist()
-                builder.primitives(opacity=0.1).sphere(
-                    center=peakcoords,
-                    radius=1,
-                    color="#da21fa",
-                    tooltip=f"peak {j + 1}",
-                ).label(position=labelcoords, text=f"{j + 1}", label_size=5)
-
-            for k in range(peaks):
-                ccp4 = builder.download(url=globals()["map_file" + str(k + 1)]).parse(
-                    format="map"
-                )
-                ccp4.volume().representation(
-                    type="isosurface",
-                    relative_isovalue=3,
-                    show_wireframe=True,
-                    show_faces=False,
-                ).color(color="#da21fa").opacity(opacity=0.25)
-
-            builder.camera(position=camerap, target=targetp, up=[0, 0, 1])
-
-            globals()["snapshot" + str(i + 1)] = builder.get_snapshot(
-                title="Main View",
-                description=f"## Anode Results: \n ### Summary \n - Anomalous difference map shown at 3σ, magenta for the top {peaks} sites listed in 'anode.lsa'",
-                transition_duration_ms=700,
-                linger_duration_ms=5000,
-                key="Main",
-            )
-
-            snapshot_list.append(globals()["snapshot" + str(i + 1)])
-
+        # Show interactions of the atom nearest the peak, if one is close enough
+        mark = ns.find_nearest_atom(
+            gemmi.Position(*peak.xyz), radius=NEAREST_ATOM_RADIUS
+        )
+        if mark is None:
+            nearest_note = f"\n - No model atom within {NEAREST_ATOM_RADIUS} Å"
         else:
-            builder = mvs.create_builder()
-
-            structure = (
-                builder.download(url=pdb_file).parse(format="pdb").model_structure()
-            )  # symmetry_mates_structure()
-            structure.component(selector="polymer").representation(
-                type="surface", size_factor=0.9
-            ).opacity(opacity=0.2).color(color="#AABDF1")
-            structure.component(selector="polymer").representation().opacity(
-                opacity=0.25
-            ).color(custom={"molstar_color_theme_name": "chain_id"})
-            structure.component(selector="ligand").representation(
-                type="ball_and_stick"
-            ).color(custom={"molstar_color_theme_name": "element-symbol"})
-            structure.component(selector="ligand").representation(
-                type="surface"
-            ).opacity(opacity=0.1).color(
-                custom={"molstar_color_theme_name": "element-symbol"}
-            )
-
-            for j in range(peaks):
-                peakcoords = np.array(
-                    [atoms_df["x"][j], atoms_df["y"][j], atoms_df["z"][j]]
-                ).tolist()
-                labelcoords = np.array(
-                    [atoms_df["x"][j], atoms_df["y"][j], atoms_df["z"][j]]
-                ).tolist()
-                builder.primitives(opacity=0.1).sphere(
-                    center=peakcoords,
-                    radius=1,
-                    color="#da21fa",
-                    tooltip=f"peak {j + 1}",
-                ).label(position=labelcoords, text=f"{j + 1}", label_size=2)  # spheres
-
-            nearest_atom_mark = ns.find_nearest_atom(
-                gemmi.Position(
-                    atoms_df["x"][i - 1], atoms_df["y"][i - 1], atoms_df["z"][i - 1]
-                )
-            )
-            residue = mvs.ComponentExpression(
-                atom_id=st[0][nearest_atom_mark.chain_idx][
-                    nearest_atom_mark.residue_idx
-                ][nearest_atom_mark.atom_idx].serial
-            )  # nearest atom id
+            nearest_note = ""
             structure.component(
-                selector=residue,
+                selector=mvs.ComponentExpression(
+                    atom_id=mark.to_cra(st[0]).atom.serial
+                ),
                 custom={
                     "molstar_show_non_covalent_interactions": True,
                     "molstar_non_covalent_interactions_radius_ang": 5.0,
                 },
-            ).focus()  # .label(text=f"{heights[i-1]} σ",)
-
-            for k in range(peaks):
-                ccp4 = builder.download(url=globals()["map_file" + str(k + 1)]).parse(
-                    format="map"
-                )
-                ccp4.volume().representation(
-                    type="isosurface",
-                    relative_isovalue=3,
-                    show_wireframe=True,
-                    show_faces=False,
-                ).color(color="#da21fa").opacity(opacity=0.25)
-
-                ccp42 = builder.download(url=globals()["fmap_file" + str(k + 1)]).parse(
-                    format="map"
-                )  # 2fo-fc
-                ccp42.volume().representation(
-                    type="isosurface",
-                    relative_isovalue=1.5,
-                    show_wireframe=True,
-                    show_faces=False,
-                ).color(color="#2f78d7").opacity(opacity=0.25)
-
-            globals()["snapshot" + str(i + 1)] = builder.get_snapshot(
-                title=f"Site {i}",
-                description=f"## Anode Results: \n ### Site {i} \n - Displaying unique anomalous peak, site {i}, height {heights[i - 1]} σ \n - Anomolous difference map 3σ, magenta \n - 2FO-FC at 1.5σ, blue \n \n [Back to Main Summary Page](#Main)",
-                transition_duration_ms=700,
-                linger_duration_ms=5000,
-                key="site1",
             )
 
-            snapshot_list.append(globals()["snapshot" + str(i + 1)])
+        for n in range(1, len(peaks) + 1):
+            add_isosurface(builder, f"map{n}", ANOM_ISOVALUE, ANOM_COLOUR)
+            add_isosurface(builder, f"fmap{n}", FOFC_ISOVALUE, FOFC_COLOUR)
 
-    with open(pdb_file) as f:
-        pdb_data = f.read()
-
-    # with open(map_file, mode="rb") as f:
-    #     map_data = f.read()
-
-    data_dict = {}
-    for i in range(peaks):
-        key = globals()["map_file" + str(i + 1)]
-        value = globals()["map_data" + str(i + 1)]
-        data_dict[key] = value
-
-        key = globals()["fmap_file" + str(i + 1)]
-        value = globals()["fmap_data" + str(i + 1)]
-        data_dict[key] = value
-
-    data_dict[pdb_file] = pdb_data
+        snapshot_list.append(
+            builder.get_snapshot(
+                title=f"Site {peak_num}",
+                description=f"## Anode Results: \n ### Site {peak_num} \n - Displaying unique anomalous peak {peak.name}, height {peak.height} σ \n - Anomalous difference map {ANOM_ISOVALUE}σ, magenta \n - 2FO-FC at {FOFC_ISOVALUE}σ, blue {nearest_note}\n \n [Back to Main Summary Page](#Main)",
+                transition_duration_ms=700,
+                linger_duration_ms=5000,
+                key=f"site{peak_num}",
+            )
+        )
 
     states = mvs.States(
         snapshots=snapshot_list, metadata=mvs.GlobalMetadata(description="anode")
     )
     html = mvs.molstar_widgets.molstar_html(states, data=data_dict, ui="stories")
-    with open(f"{results_directory}/anode.html", "w") as f:
-        f.write(html)
-
-    # clean up
-    tmpdir = results_directory + "/tmp_molviewspec"
-    shutil.rmtree(str(tmpdir))
-    os.remove(map_file)
+    (results_directory / "anode.html").write_text(html)

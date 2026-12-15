@@ -15,6 +15,9 @@ ANOM_RADIUS = 3  # Å, radius of anomalous map cropped around each peak
 FOFC_RADIUS = 6  # Å, radius of 2FO-FC map cropped around each peak
 NEAREST_ATOM_RADIUS = 5  # Å, max peak to atom distance for showing interactions
 
+# CCP4 map header word numbers (1-based, as in the CCP4 format spec)
+CCP4_DMIN, CCP4_DMAX, CCP4_DMEAN, CCP4_RMS = 20, 21, 22, 55
+
 
 class Peak(NamedTuple):
     name: str
@@ -66,7 +69,7 @@ def crop_map(
     cropped.update_ccp4_header(update_stats=False)
     # Keep the full map's DMIN, DMAX, DMEAN and RMS, as the viewer contours
     # relative to these and the masked map is mostly zeros
-    for word in (20, 21, 22, 55):
+    for word in (CCP4_DMIN, CCP4_DMAX, CCP4_DMEAN, CCP4_RMS):
         cropped.set_header_float(word, ccp4.header_float(word))
 
     cell = ccp4.grid.unit_cell
